@@ -4,10 +4,11 @@ app.py - Streamlit front end for the AI Face Recognition Attendance System.
 Run locally:   streamlit run app.py
 
 Pages: Dashboard, Student Registration, Face Recognition, Attendance Records,
-Student Management, About Project. All business logic lives in modules/.
+Monthly Report, Student Management, About Project. All business logic lives in modules/.
 """
 
 import hmac
+import hashlib
 import time
 from datetime import timedelta
 from typing import List, Optional, Tuple
@@ -21,7 +22,9 @@ import config
 import download_models
 from modules import attendance_manager as am
 from modules import database
+from modules import liveness
 from modules import student_manager as sm
+from modules import ui
 from modules.face_detection import FaceDetector, ModelError
 from modules.face_recognition import (AMBIGUOUS, LOW_QUALITY, MATCH, UNKNOWN,
                                       FaceRecognizer, Gallery)
@@ -30,21 +33,11 @@ st.set_page_config(page_title=config.APP_TITLE, page_icon="🎓", layout="wide",
                    initial_sidebar_state="expanded")
 
 PAGES = ["Dashboard", "Student Registration", "Face Recognition",
-         "Attendance Records", "Student Management", "About Project"]
+         "Attendance Records", "Monthly Report", "Student Management", "About Project"]
 
-CSS = """
-<style>
-.hero {background: linear-gradient(120deg, #0b3d91 0%, #1565c0 60%, #1e88e5 100%);
-       padding: 1.3rem 1.6rem; border-radius: 14px; color: #fff; margin-bottom: 1.2rem;}
-.hero h1 {color: #fff; font-size: 1.7rem; margin: 0; padding: 0;}
-.hero p {color: #dbe9ff; margin: .25rem 0 0 0; font-size: .95rem;}
-div[data-testid="stMetric"] {background: #f4f7fc; border: 1px solid #dfe7f5;
-       border-left: 5px solid #1565c0; padding: .8rem 1rem; border-radius: 10px;}
-div[data-testid="stMetric"] label {color: #3c4a63;}
-.note {background:#fff8e1; border-left:5px solid #f9a825; padding:.7rem 1rem;
-       border-radius:8px; color:#5d4400; font-size:.92rem;}
-</style>
-"""
+NAV_ICONS = {"Dashboard": "📊", "Student Registration": "🧑‍🎓", "Face Recognition": "🎥",
+             "Attendance Records": "🗂️", "Monthly Report": "📅", "Student Management": "👥",
+             "About Project": "ℹ️"}
 
 
 # ==========================================================================
@@ -83,8 +76,15 @@ def require_login() -> None:
     password = config.get_admin_password()
     if not password or st.session_state.get("authed"):
         return
-    st.markdown(f"<div class='hero'><h1>🎓 {config.APP_TITLE}</h1><p>{config.UNIVERSITY}</p></div>",
-                unsafe_allow_html=True)
+    st.markdown(f"<div class='login-wrap'><div class='logo'>🎓</div><h1>{ui.esc(config.APP_TITLE)}</h1>"
+                f"<p>{ui.esc(config.UNIVERSITY)} · Admin sign in</p></div>", unsafe_allow_html=True)
+    _, mid, _ = st.columns([1, 1.2, 1])
+    with mid:
+        _login_form(password)
+    st.stop()
+
+
+def _login_form(password: str) -> None:
     with st.form("login_form"):
         entered = st.text_input("Admin password", type="password")
         submitted = st.form_submit_button("Sign in")
@@ -94,14 +94,15 @@ def require_login() -> None:
             st.rerun()
         else:
             st.error("Incorrect password.")
-    st.stop()
 
 
 # ==========================================================================
 # Small helpers
 # ==========================================================================
 def hero(title: str, subtitle: str) -> None:
-    st.markdown(f"<div class='hero'><h1>{title}</h1><p>{subtitle}</p></div>", unsafe_allow_html=True)
+    """Page header. `title` starts with an emoji icon, e.g. '📊 Admin Dashboard'."""
+    icon, _, text = title.partition(" ")
+    ui.page_header(icon, text, subtitle)
 
 
 def show_bgr(image_bgr: np.ndarray, caption: Optional[str] = None) -> None:
@@ -121,28 +122,33 @@ def show_flash(scope: str) -> None:
 
 def report_outcomes(outcomes: List[am.FaceOutcome], saved: bool) -> None:
     if not outcomes:
-        st.warning(f"No usable face detected (faces smaller than {config.MIN_FACE_SIZE_PX}px are ignored). "
-                   "Move closer, face the camera and improve the lighting.")
+        ui.callout("warn", f"<b>No usable face detected.</b> Faces smaller than {config.MIN_FACE_SIZE_PX}px are "
+                           "ignored. Move closer, face the camera and improve the lighting.")
         return
     for i, o in enumerate(outcomes, start=1):
         m = o.match
-        prefix = f"Face {i}: " if len(outcomes) > 1 else ""
+        tag = f"Face {i} · " if len(outcomes) > 1 else ""
         if m.status == MATCH:
+            who = f"{m.roll_no} · similarity {m.score:.2f}"
             if not saved:
-                st.success(f"{prefix}✅ {m.name} ({m.roll_no}) recognised - similarity {m.score:.2f} "
-                           "(test mode, attendance NOT saved)")
+                ui.result_card("blue", ui.initials(m.name), f"{tag}{m.name}",
+                               f"{who} · recognised (test mode, attendance NOT saved)", "TEST MODE")
             elif o.event == am.MARKED:
-                st.success(f"{prefix}✅ {m.name} ({m.roll_no}) marked PRESENT at {o.marked_time} "
-                           f"- similarity {m.score:.2f}")
+                status = o.status or "PRESENT"
+                ui.result_card("amber" if status == "LATE" else "green", ui.initials(m.name), f"{tag}{m.name}",
+                               f"{who} · marked {status} at {o.marked_time}", status, f"at {o.marked_time}")
             else:
-                st.info(f"{prefix}ℹ️ {m.name} ({m.roll_no}) was already marked present today "
-                        f"at {o.marked_time}. No duplicate entry created.")
+                status = (o.status or "PRESENT").lower()
+                ui.result_card("blue", ui.initials(m.name), f"{tag}{m.name}",
+                               f"{who} · was already marked {status} today at {o.marked_time}. "
+                               "No duplicate entry created.", "ALREADY MARKED")
         elif m.status == UNKNOWN:
-            st.error(f"{prefix}❌ UNKNOWN / NOT REGISTERED (best similarity {m.score:.2f})")
+            ui.result_card("red", "?", f"{tag}UNKNOWN / NOT REGISTERED",
+                           f"Best similarity {m.score:.2f}, below the threshold", "UNKNOWN")
         elif m.status == AMBIGUOUS:
-            st.warning(f"{prefix}⚠️ Ambiguous match - {m.reason}")
+            ui.result_card("amber", "?", f"{tag}Ambiguous match", str(m.reason), "AMBIGUOUS")
         elif m.status == LOW_QUALITY:
-            st.warning(f"{prefix}⚠️ {m.reason}")
+            ui.result_card("amber", "!", f"{tag}Low quality face", str(m.reason), "LOW QUALITY")
 
 
 def details_table(outcomes: List[am.FaceOutcome]) -> pd.DataFrame:
@@ -162,32 +168,44 @@ def page_dashboard() -> None:
     total_students = database.count_students()
     present_today = database.count_present_on(today)
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Registered students", total_students)
-    c2.metric("Total attendance records", database.count_attendance())
-    c3.metric("Present today", f"{present_today} / {total_students}" if total_students else present_today)
-    c4.metric("Unknown faces detected", database.count_unknown())
+    cards = st.columns(5)
+    with cards[0]:
+        ui.kpi_card("Students", total_students, "🧑‍🎓", "blue")
+    with cards[1]:
+        ui.kpi_card("Records", database.count_attendance(), "🗂️", "violet")
+    with cards[2]:
+        ui.kpi_card("Present today", f"{present_today} / {total_students}" if total_students else present_today,
+                    "✅", "green", today)
+    with cards[3]:
+        ui.kpi_card("Unknown faces", database.count_unknown(), "❓", "amber", "not registered")
+    with cards[4]:
+        ui.kpi_card("Proxy blocked", database.count_liveness_failures(), "🛡️", "red",
+                    "failed head-turn")
+    st.write("")
 
     left, right = st.columns([3, 2])
     with left:
-        st.subheader("Attendance - last 14 days")
-        rows = database.attendance_counts_by_day(14)
-        if rows:
-            chart = pd.DataFrame([dict(r) for r in rows]).sort_values("date").set_index("date")
-            st.bar_chart(chart["present"])
-        else:
-            st.info("No attendance has been recorded yet.")
+        with st.container(border=True):
+            ui.section_title("Attendance - last 14 days", "Students marked present per day")
+            rows = database.attendance_counts_by_day(14)
+            if rows:
+                chart = pd.DataFrame([dict(r) for r in rows]).sort_values("date")
+                chart["date"] = pd.to_datetime(chart["date"])
+                st.bar_chart(chart.set_index("date")["present"], color="#2563EB", height=300)
+            else:
+                ui.empty_state("📈", "No attendance yet", "The chart appears after the first check-in.")
     with right:
-        st.subheader(f"Present today ({today})")
-        df = am.attendance_dataframe(today, today)
-        if df.empty:
-            st.info("Nobody has been marked present today.")
-        else:
-            st.dataframe(df[["Roll No", "Name", "Time"]], hide_index=True)
+        with st.container(border=True):
+            ui.section_title(f"Present today", today)
+            df = am.attendance_dataframe(today, today)
+            if df.empty:
+                ui.empty_state("🕘", "Nobody yet", "Marked students will be listed here.")
+            else:
+                cols = [c for c in ["Roll No", "Name", "Time", "Status"] if c in df.columns]
+                ui.show_table(df[cols], status_cols=["Status"], height=300)
 
     if total_students == 0:
-        st.markdown("<div class='note'>Start by opening <b>Student Registration</b> and registering "
-                    "at least one student.</div>", unsafe_allow_html=True)
+        ui.callout("info", "<b>Get started:</b> open <b>Student Registration</b> and register at least one student.")
 
 
 # ==========================================================================
@@ -209,6 +227,7 @@ def render_registration(prefix: str) -> None:
     roll = c2.text_input("Roll number", key=f"{prefix}_roll_{nonce}", max_chars=config.ROLL_NO_MAX_LENGTH,
                          help="Must be unique, e.g. BSCS-5-021")
 
+    ui.section_title("Face photos")
     st.markdown(
         f"Provide **{config.MIN_IMAGES_PER_STUDENT}-{config.MAX_IMAGES_PER_STUDENT} clear photos** of one face: "
         "front view, slight left/right turns, different lighting, with and without glasses if worn."
@@ -265,7 +284,8 @@ def render_registration(prefix: str) -> None:
 
 def page_registration() -> None:
     hero("🧑‍🎓 Student Registration", "Register a student's face so attendance can be marked automatically")
-    render_registration("reg")
+    with st.container(border=True):
+        render_registration("reg")
 
 
 # ==========================================================================
@@ -326,10 +346,10 @@ def run_live(detector: FaceDetector, recognizer: FaceRecognizer, threshold: floa
                     seen.add(m.student_id)
                     streaks[m.student_id] = streaks.get(m.student_id, 0) + 1
                     if save and streaks[m.student_id] >= config.LIVE_CONFIRM_FRAMES and m.student_id not in marked:
-                        o.event, o.marked_time = am.mark_attendance(m)
+                        o.event, o.marked_time, o.status = am.mark_attendance(m)
                         marked.add(m.student_id)
                         if o.event == am.MARKED:
-                            st.toast(f"✅ {m.name} ({m.roll_no}) marked PRESENT at {o.marked_time}")
+                            st.toast(f"✅ {m.name} ({m.roll_no}) marked {o.status} at {o.marked_time}")
                         else:
                             st.toast(f"ℹ️ {m.name} was already marked today")
                 elif m.status in (UNKNOWN, AMBIGUOUS) and save and now - last_unknown_log > 10:
@@ -349,6 +369,137 @@ def run_live(detector: FaceDetector, recognizer: FaceRecognizer, threshold: floa
     st.session_state["live"] = False
 
 
+def _capture_features(photo, detector: FaceDetector, recognizer: FaceRecognizer):
+    """Decode one camera photo -> (dict with feature/yaw/face/jpeg, None) or (None, error text)."""
+    data = photo.getvalue()
+    image = sm.decode_image(data)
+    if image is None:
+        return None, "Could not read the photo."
+    faces = detector.detect(image)
+    if not faces:
+        return None, (f"No clear face found (faces under {config.MIN_FACE_SIZE_PX}px are ignored). "
+                      "Move closer and improve the lighting.")
+    if len(faces) > 1:
+        return None, "More than one face in the photo. Only the student should be in front of the camera."
+    feature, sharpness = recognizer.extract(image, faces[0])
+    return {"feature": feature, "sharp": sharpness, "yaw": liveness.yaw_ratio(faces[0]),
+            "face": faces[0], "jpeg": data}, None
+
+
+def _reset_liveness() -> None:
+    for key in ("liv_challenge", "liv_data", "liv_started", "liv_final", "liv_bad_hash", "liv_failures"):
+        st.session_state.pop(key, None)
+
+
+def _finish_liveness(steps: List[str], data: list, flip: bool, threshold: float, save: bool) -> None:
+    """Judge a completed challenge ONCE and keep the outcome in session state."""
+    ss = st.session_state
+    if "liv_final" not in ss:
+        result = liveness.verify_sequence(steps, [d["yaw"] for d in data],
+                                          [d["feature"] for d in data], flip)
+        center = data[0]
+        final = {"passed": result.passed, "reason": result.reason, "jpeg": center["jpeg"]}
+        if not result.passed:
+            if save:
+                database.insert_unknown(None, f"{database.LIVENESS_REASON_PREFIX}: {result.reason}")
+        else:
+            gallery = Gallery.from_database()
+            match = gallery.identify(center["feature"], center["sharp"], threshold)
+            outcome = am.FaceOutcome(face=center["face"], match=match)
+            if save and match.status == MATCH:
+                outcome.event, outcome.marked_time, outcome.status = am.mark_attendance(match)
+            elif save and match.status in (UNKNOWN, AMBIGUOUS):
+                database.insert_unknown(match.score, match.reason or match.status)
+            final["outcome"] = outcome
+            final["empty_gallery"] = len(gallery) == 0
+        ss["liv_final"] = final
+
+    final = ss["liv_final"]
+    if not final["passed"]:
+        ui.callout("danger", f"<b>🚫 Check-in blocked</b><br>{ui.esc(final['reason'])}")
+    elif final.get("empty_gallery"):
+        st.warning("No students are registered yet. Register a student first.")
+    else:
+        image = sm.decode_image(final["jpeg"])
+        if image is not None:
+            show_bgr(am.annotate(image, [final["outcome"]]))
+        ui.callout("good", "<b>✅ Liveness check passed</b> - the head turn was verified.")
+        report_outcomes([final["outcome"]], saved=save)
+    if st.button("➕ New check-in", key="liv_new"):
+        _reset_liveness()
+        st.rerun()
+
+
+def render_secure_checkin(detector: FaceDetector, recognizer: FaceRecognizer,
+                          threshold: float, save: bool) -> None:
+    """Three photos: look straight, then turn the head both ways in random order."""
+    ss = st.session_state
+    st.caption("Use this for real attendance. You will take 3 photos: look straight, then turn your head "
+               "one way and then the other (the order is random each time). A printed photo or a phone "
+               "screen cannot do this. Click **Allow** when the browser asks for the camera.")
+    flip = st.checkbox("Left/right feels reversed on my camera", value=bool(config.CAMERA_IS_MIRRORED),
+                       key="liv_flip", help="Tick this if 'turn left' is being rejected when you turn the right way.")
+
+    steps = ss.get("liv_challenge")
+    if steps is None:
+        if st.button("🛡️ Start secure check-in", type="primary", key="liv_start"):
+            ss["liv_challenge"] = liveness.new_challenge()
+            ss["liv_data"] = []
+            ss["liv_started"] = time.time()
+            ss["liv_failures"] = 0
+            ss["liv_nonce"] = ss.get("liv_nonce", 0) + 1
+            st.rerun()
+        return
+
+    data = ss["liv_data"]
+    if len(data) == len(steps):                       # all photos taken
+        _finish_liveness(steps, data, flip, threshold, save)
+        return
+
+    nonce = ss["liv_nonce"]
+    if time.time() - ss["liv_started"] > config.LIVENESS_TIME_LIMIT_SECONDS:
+        _reset_liveness()
+        st.error(f"Time limit of {config.LIVENESS_TIME_LIMIT_SECONDS}s passed. Press Start to try again.")
+        return
+    if st.button("Cancel", key=f"liv_cancel_{nonce}"):
+        _reset_liveness()
+        st.rerun()
+
+    index = len(data)
+    st.progress(index / len(steps), text=f"Step {index + 1} of {len(steps)}")
+    ui.callout("info", f"<b>👉 {ui.esc(liveness.instruction(steps[index]))}</b>")
+    photo = st.camera_input("Take the photo", key=f"liv_cam_{nonce}_{index}")
+    if photo is None:
+        return
+
+    captured, error = _capture_features(photo, detector, recognizer)
+    if error:
+        st.error(error + " Press the camera's clear/retake button and try again.")
+        return
+    yaw = captured["yaw"]
+    if liveness.pose_matches(steps[index], yaw, flip):
+        data.append(captured)
+        st.rerun()
+        return
+
+    # Wrong pose. Count each DIFFERENT rejected photo once (reruns re-show the same one).
+    photo_hash = hashlib.sha1(captured["jpeg"]).hexdigest()
+    if ss.get("liv_bad_hash") != photo_hash:
+        ss["liv_bad_hash"] = photo_hash
+        ss["liv_failures"] = ss.get("liv_failures", 0) + 1
+    left = config.LIVENESS_MAX_POSE_FAILURES - ss["liv_failures"]
+    if left <= 0:
+        reason = f"could not perform the requested head turn ({config.LIVENESS_MAX_POSE_FAILURES} photos rejected)"
+        if save:
+            database.insert_unknown(None, f"{database.LIVENESS_REASON_PREFIX}: {reason}")
+        _reset_liveness()
+        st.error(f"🚫 Check-in blocked: {reason}.")
+        return
+    st.warning(f"Pose not accepted. Measured head turn {yaw:+.2f} ({liveness.describe_pose(yaw)}). "
+               f"Retake the photo and: {liveness.instruction(steps[index]).lower()}. "
+               f"Attempts left: {left}.")
+
+
 def page_recognition() -> None:
     hero("🎥 Face Recognition", "Recognise registered students and mark attendance automatically")
     models = get_models()
@@ -363,15 +514,20 @@ def page_recognition() -> None:
                                 help="Use this while tuning the threshold with test images.")
     save = not test_mode
 
-    st.markdown(
-        "<div class='note'><b>Limitation:</b> this system has <b>no true liveness detection</b>. A good "
-        "printed photo or a phone/tablet screen showing a student's face may still be accepted. Safeguards "
-        "that ARE active: sharpness check, minimum face size, ambiguity check, "
-        f"{config.LIVE_CONFIRM_FRAMES}-frame confirmation in live mode, and one entry per student per day. "
-        "For real exams or payroll, supervise the camera.</div>", unsafe_allow_html=True)
-    st.write("")
-
-    tab_snap, tab_upload, tab_live = st.tabs(["📷 Camera snapshot", "📁 Upload photo", "🔴 Live webcam (local only)"])
+    ui.callout("warn", "<b>Which tab to use:</b> <b>Secure check-in</b> asks for a random head turn, so a printed "
+                       "photo or a single phone-screen photo should be refused. <b>Quick snapshot, Upload photo and "
+                       "Live webcam have NO liveness check</b> - use them for testing and demos only.<br>"
+                       "<b>Limits:</b> a person holding photos of the student taken at the right angles, or a "
+                       "recorded video played in time with the challenge, may still pass. Other safeguards "
+                       "(sharpness, minimum face size, ambiguity check, one entry per student per day) reduce, "
+                       "but do not remove, cheating. Supervise important check-ins.")
+    tab_labels = ["📷 Quick snapshot (no liveness)", "📁 Upload photo", "🔴 Live webcam (local only)"]
+    if config.LIVENESS_ENABLED:
+        secure_tab, tab_snap, tab_upload, tab_live = st.tabs(["🛡️ Secure check-in (head-turn)"] + tab_labels)
+        with secure_tab:
+            render_secure_checkin(detector, recognizer, threshold, save)
+    else:
+        tab_snap, tab_upload, tab_live = st.tabs(tab_labels)
 
     with tab_snap:
         st.caption("Works locally and on the cloud. Click **Allow** when the browser asks for camera access.")
@@ -412,9 +568,10 @@ def page_attendance() -> None:
     hero("🗂️ Attendance Records", "Search, filter and export attendance")
     today = am.today_str()
 
-    c1, c2 = st.columns([1, 2])
-    view = c1.radio("Show", ["Today", "Complete history", "Custom date range"], key="att_view")
-    search = c2.text_input("Search by student name or roll number", key="att_search")
+    with st.container(border=True):
+        c1, c2 = st.columns([1, 2])
+        view = c1.radio("Show", ["Today", "Complete history", "Custom date range"], key="att_view")
+        search = c2.text_input("Search by student name or roll number", key="att_search")
 
     date_from = date_to = None
     if view == "Today":
@@ -429,17 +586,74 @@ def page_attendance() -> None:
             return
 
     df = am.attendance_dataframe(date_from, date_to, search or None)
-    m1, m2 = st.columns(2)
-    m1.metric("Records shown", len(df))
-    m2.metric("Distinct students", df["Roll No"].nunique() if not df.empty else 0)
+    k1, k2, _ = st.columns([1, 1, 2])
+    with k1:
+        ui.kpi_card("Records shown", len(df), "🗂️", "blue")
+    with k2:
+        ui.kpi_card("Distinct students", df["Roll No"].nunique() if not df.empty else 0, "🧑‍🎓", "violet")
+    st.write("")
 
     if df.empty:
-        st.info("No attendance records match these filters.")
+        ui.empty_state("🔎", "No records found", "Try another date range or search text.")
         return
-    st.dataframe(df, hide_index=True)
+    ui.show_table(df, status_cols=["Status"])
     label = {"Today": f"today_{today}", "Complete history": "history"}.get(view, f"{date_from}_to_{date_to}")
     st.download_button("⬇️ Download CSV report", data=am.dataframe_to_csv_bytes(df),
                        file_name=f"attendance_{label}.csv", mime="text/csv")
+
+
+# ==========================================================================
+# Page: Monthly Report
+# ==========================================================================
+MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July",
+               "August", "September", "October", "November", "December"]
+
+
+def page_monthly_report() -> None:
+    hero("📅 Monthly Report", "Who attended, who was late, who is absent, and who is near the attendance limit")
+    today = am.now_local().date()
+    f1, f2, _ = st.columns([1, 1, 2])
+    c1, c2 = f1, f2
+    month = c1.selectbox("Month", list(range(1, 13)), index=today.month - 1,
+                         format_func=lambda m: MONTH_NAMES[m - 1], key="rep_month")
+    years = list(range(today.year - 2, today.year + 1))
+    year = c2.selectbox("Year", years, index=len(years) - 1, key="rep_year")
+
+    report, class_days = am.monthly_report(int(year), int(month))
+    if report.empty:
+        ui.empty_state("🧑‍🎓", "No students registered yet", "Register students first to see the report.")
+        return
+
+    shortage = int((report["Status"] == "SHORTAGE").sum())
+    at_risk = int((report["Status"] == "AT RISK").sum())
+    cards = st.columns(4)
+    with cards[0]:
+        ui.kpi_card("Class days", class_days, "📆", "blue", "this month")
+    with cards[1]:
+        ui.kpi_card("Students", len(report), "🧑‍🎓", "violet")
+    with cards[2]:
+        ui.kpi_card("Shortage", shortage, "🚨", "red", f"below {config.SHORTAGE_PERCENT:g}%")
+    with cards[3]:
+        ui.kpi_card("At risk", at_risk, "⚠️", "amber", "close to the limit")
+    st.write("")
+    st.caption(
+        f"A **class day** is any day on which at least one student was marked present (there is no timetable in "
+        f"this system). **Late** (arriving after {config.CLASS_START_TIME or 'n/a'} + {config.LATE_GRACE_MINUTES} min) "
+        f"counts as attended. The shortage limit is **{config.SHORTAGE_PERCENT:g}%** - set the limit your own "
+        f"university uses in `config.py`.")
+
+    if class_days == 0:
+        st.info("No attendance was recorded in this month.")
+        return
+    if shortage or at_risk:
+        warn = report[report["Status"].isin(["SHORTAGE", "AT RISK"])]
+        items = "".join(f"<li><b>{ui.esc(r['Name'])}</b> ({ui.esc(r['Roll No'])}) - {r['Attendance %']:g}% - "
+                        f"{ui.badge(r['Status'], 'red' if r['Status'] == 'SHORTAGE' else 'amber')}</li>"
+                        for _, r in warn.iterrows())
+        ui.callout("warn", f"<b>Students needing attention</b><ul>{items}</ul>")
+    ui.show_table(report, status_cols=["Status"], percent_col="Attendance %")
+    st.download_button("⬇️ Download monthly report (CSV)", data=am.dataframe_to_csv_bytes(report),
+                       file_name=f"monthly_report_{int(year)}-{int(month):02d}.csv", mime="text/csv")
 
 
 # ==========================================================================
@@ -450,19 +664,20 @@ def page_students() -> None:
     tab_list, tab_add = st.tabs(["📋 Registered students", "➕ Add new student"])
 
     with tab_add:
-        render_registration("mgmt")
+        with st.container(border=True):
+            render_registration("mgmt")
 
     with tab_list:
         show_flash("list")
         students = database.list_students()
         if not students:
-            st.info("No students registered yet. Use the **Add new student** tab.")
+            ui.empty_state("🧑‍🎓", "No students registered yet", "Use the 'Add new student' tab.")
             return
         table = pd.DataFrame([{"Roll No": s["roll_no"], "Name": s["name"], "Face images": s["face_count"],
                                "Registered": s["created_at"]} for s in students])
-        st.dataframe(table, hide_index=True)
+        ui.show_table(table)
 
-        st.subheader("Student details")
+        ui.section_title("Student details")
         by_id = {s["id"]: s for s in students}
         chosen = st.selectbox("Select a student", list(by_id.keys()),
                               format_func=lambda i: f"{by_id[i]['roll_no']} - {by_id[i]['name']}", key="mgmt_pick")
@@ -474,9 +689,13 @@ def page_students() -> None:
         history = am.attendance_dataframe(search=student["roll_no"])
         history = history[history["Roll No"] == student["roll_no"]] if not history.empty else history
         d1, d2, d3 = st.columns(3)
-        d1.metric("Roll number", student["roll_no"])
-        d2.metric("Face images", student["face_count"])
-        d3.metric("Days present", len(history))
+        with d1:
+            ui.kpi_card("Roll number", student["roll_no"], "🪪", "blue")
+        with d2:
+            ui.kpi_card("Face images", student["face_count"], "🖼️", "violet")
+        with d3:
+            ui.kpi_card("Days present", len(history), "✅", "green")
+        st.write("")
         st.write(f"**Name:** {student['name']}  ·  **Registered:** {student['created_at']}")
 
         paths = [config.BASE_DIR / p for p in database.get_student_images(chosen)]
@@ -520,9 +739,18 @@ def page_students() -> None:
 def page_about() -> None:
     hero("ℹ️ About Project", f"{config.UNIVERSITY} · BS Computer Science · Computer Vision")
     st.markdown(f"""
+### The problem it addresses
+Manual and photo-only attendance is easy to cheat: a friend can answer for an absent student ("proxy attendance"),
+and a photo can stand in for a face. Students also often learn about an attendance **shortage** only when it is too
+late - for example, NUML Islamabad students asked for relief
+after being barred from final exams for short attendance (Express Tribune, January 2025). This system
+(1) makes proxy check-ins harder with a **random head-turn liveness check**, and (2) gives a **monthly report**
+that flags students who are below, or close to, the attendance limit while there is still time to act.
+
 ### What it does
-Registered students are recognised from their face and marked **PRESENT** automatically - one record per student per day.
-Unregistered people are shown as **UNKNOWN - NOT REGISTERED** and counted on the dashboard.
+Registered students check in by face and are marked **PRESENT** (or **LATE** after the grace period) - one record per
+student per day. Unregistered people are shown as **UNKNOWN - NOT REGISTERED** and counted on the dashboard.
+Check-ins that fail the head-turn challenge are counted as **proxy attempts blocked**.
 
 ### Pipeline
 1. **YuNet** (OpenCV `FaceDetectorYN`) finds faces and 5 landmarks.
@@ -539,8 +767,10 @@ Python · Streamlit · OpenCV (YuNet + SFace) · NumPy · Pandas · SQLite
 ### Accuracy and limitations
 - A threshold trades **false accepts** (a stranger accepted) against **false rejects** (a student missed). No
   threshold removes both; tune it on your own camera and students (see README).
-- **No liveness detection.** A printed photo or a screen replay can fool face recognition. Partial safeguards are
-  listed on the Face Recognition page; they reduce, but do not eliminate, this risk.
+- **Liveness is a head-turn challenge, not a guarantee.** It should stop a single printed photo or a single
+  phone-screen photo. It does not stop photos taken at the right angles, or a recorded video played in time
+  with the challenge. Quick snapshot, Upload and Live webcam have no liveness check at all.
+- The head-turn thresholds are starting values and must be calibrated on your camera (see README).
 - Accuracy drops with poor light, extreme angles, masks and low-resolution cameras.
 
 ### Privacy
@@ -554,22 +784,28 @@ password, and delete students (which removes their images) when they leave.
 # ==========================================================================
 def main() -> None:
     init_app()
-    st.markdown(CSS, unsafe_allow_html=True)
+    ui.inject_css()
     require_login()
 
-    st.sidebar.markdown(f"### 🎓 {config.APP_TITLE}")
-    st.sidebar.caption(config.UNIVERSITY)
-    page = st.sidebar.radio("Navigation", PAGES, label_visibility="collapsed", key="nav")
-    if config.get_admin_password() and st.sidebar.button("Sign out"):
-        st.session_state["authed"] = False
-        st.rerun()
-    st.sidebar.divider()
+    with st.sidebar:
+        st.markdown(f"<div class='brand'><div class='logo'>🎓</div><div><div class='t1'>"
+                    f"{ui.esc(config.APP_TITLE)}</div><div class='t2'>{ui.esc(config.UNIVERSITY)}</div></div></div>"
+                    "<div class='nav-caption'>Menu</div>", unsafe_allow_html=True)
+        page = st.radio("Navigation", PAGES, label_visibility="collapsed", key="nav",
+                        format_func=lambda p: f"{NAV_ICONS[p]}   {p}")
+        st.divider()
+        if config.get_admin_password() and st.button("Sign out"):
+            st.session_state["authed"] = False
+            st.rerun()
+        st.markdown("<div class='side-foot'>Computer Vision project<br>YuNet + SFace · SQLite</div>",
+                    unsafe_allow_html=True)
 
     {
         "Dashboard": page_dashboard,
         "Student Registration": page_registration,
         "Face Recognition": page_recognition,
         "Attendance Records": page_attendance,
+        "Monthly Report": page_monthly_report,
         "Student Management": page_students,
         "About Project": page_about,
     }[page]()
