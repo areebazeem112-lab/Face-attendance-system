@@ -188,14 +188,14 @@ def load_gallery() -> List[Tuple[int, str, str, np.ndarray]]:
 # Attendance
 # --------------------------------------------------------------------------
 def insert_attendance(student_id: int, roll_no: str, name: str, date: str, time: str,
-                      score: Optional[float]) -> bool:
+                      score: Optional[float], status: str = "PRESENT") -> bool:
     """Insert today's attendance row. Returns True if a NEW row was created,
     False if the student was already marked for that date (UNIQUE constraint)."""
     with get_connection() as conn:
         cur = conn.execute(
             """INSERT OR IGNORE INTO attendance (student_id, roll_no, name, date, time, status, score)
-               VALUES (?, ?, ?, ?, ?, 'PRESENT', ?)""",
-            (student_id, roll_no, name, date, time, score),
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (student_id, roll_no, name, date, time, status, score),
         )
         return cur.rowcount == 1
 
@@ -260,6 +260,22 @@ def insert_unknown(best_score: Optional[float], reason: str) -> None:
         )
 
 
+LIVENESS_REASON_PREFIX = "Liveness failed"
+
+
 def count_unknown() -> int:
+    """Unknown/ambiguous faces (liveness failures are counted separately)."""
     with get_connection() as conn:
-        return int(conn.execute("SELECT COUNT(*) FROM unknown_log").fetchone()[0])
+        return int(conn.execute(
+            "SELECT COUNT(*) FROM unknown_log WHERE reason IS NULL OR reason NOT LIKE ?",
+            (LIVENESS_REASON_PREFIX + "%",),
+        ).fetchone()[0])
+
+
+def count_liveness_failures() -> int:
+    """Check-in attempts blocked because the head-turn challenge failed."""
+    with get_connection() as conn:
+        return int(conn.execute(
+            "SELECT COUNT(*) FROM unknown_log WHERE reason LIKE ?",
+            (LIVENESS_REASON_PREFIX + "%",),
+        ).fetchone()[0])

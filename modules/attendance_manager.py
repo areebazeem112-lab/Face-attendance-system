@@ -9,8 +9,9 @@ Duplicate protection is enforced twice:
 
 import io
 from dataclasses import dataclass
-from datetime import datetime
-from typing import List, Optional
+from datetime import date as date_type
+from datetime import datetime, timedelta
+from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -52,20 +53,42 @@ class FaceOutcome:
     match: MatchResult
     event: Optional[str] = None       # MARKED / ALREADY_MARKED / None
     marked_time: Optional[str] = None
+    status: Optional[str] = None      # PRESENT / LATE (of the saved row)
 
 
-def mark_attendance(match: MatchResult) -> tuple:
-    """Record PRESENT for a matched student. Returns (event, time_string)."""
+def status_for(now: datetime) -> str:
+    """PRESENT, or LATE when `now` is after CLASS_START_TIME + LATE_GRACE_MINUTES."""
+    start = (config.CLASS_START_TIME or "").strip()
+    if not start:
+        return "PRESENT"
+    try:
+        hour, minute = (int(part) for part in start.split(":"))
+        limit = now.replace(hour=hour, minute=minute, second=0, microsecond=0) \
+            + timedelta(minutes=config.LATE_GRACE_MINUTES)
+    except ValueError:
+        return "PRESENT"
+    return "LATE" if now > limit else "PRESENT"
+
+
+def mark_attendance(match: MatchResult, now: Optional[datetime] = None) -> Tuple[str, str, str]:
+    """Record attendance for a matched student.
+
+    Returns (event, time_string, status): event is MARKED or ALREADY_MARKED,
+    status is the PRESENT/LATE value stored for today.
+    """
     if match.status != MATCH or match.student_id is None:
         raise ValueError("Can only mark attendance for a MATCH result.")
-    now = now_local()
+    now = now or now_local()
     date, time = now.strftime("%Y-%m-%d"), now.strftime("%H:%M:%S")
+    status = status_for(now)
     created = database.insert_attendance(match.student_id, match.roll_no, match.name,
-                                         date, time, match.score)
+                                         date, time, match.score, status)
     if created:
-        return MARKED, time
+        return MARKED, time, status
     existing = database.get_attendance_for_student_on(match.student_id, date)
-    return ALREADY, (existing["time"] if existing else time)
+    if existing:
+        return ALREADY, existing["time"], existing["status"]
+    return ALREADY, time, status
 
 
 def recognise_faces(image_bgr: np.ndarray, detector: FaceDetector, recognizer: FaceRecognizer,
@@ -108,7 +131,7 @@ def process_image(image_bgr: np.ndarray, detector: FaceDetector, recognizer: Fac
                 o.event = ALREADY
                 continue
             seen_today.add(o.match.student_id)
-            o.event, o.marked_time = mark_attendance(o.match)
+            o.event, o.marked_time, o.status = mark_attendance(o.match)
         elif o.match.status in (UNKNOWN, AMBIGUOUS) and log_unknown:
             database.insert_unknown(o.match.score, o.match.reason or o.match.status)
     return outcomes
@@ -130,6 +153,65 @@ def attendance_dataframe(date_from: Optional[str] = None, date_to: Optional[str]
                             "time": "Time", "status": "Status", "score": "Match Score"})
     df["Match Score"] = df["Match Score"].round(3)
     return df[COLUMNS]
+
+
+REPORT_COLUMNS = ["Roll No", "Name", "Class days", "Present", "Late", "Absent",
+                  "Attendance %", "Status"]
+
+
+def month_bounds(year: int, month: int) -> Tuple[str, str]:
+    first = date_type(year, month, 1)
+    nxt = date_type(year + (month == 12), month % 12 + 1, 1)
+    return first.isoformat(), (nxt - timedelta(days=1)).isoformat()
+
+
+def monthly_report(year: int, month: int) -> Tuple[pd.DataFrame, int]:
+    """Per-student attendance for one month.
+
+    A CLASS DAY is any date on which at least one student was marked (the system
+    has no timetable). LATE counts as attended. A student is only counted
+    absent for class days on or after their registration date.
+
+    Status: SHORTAGE (< SHORTAGE_PERCENT), AT RISK (within SHORTAGE_WARNING_MARGIN
+    above it), OK, or NO CLASS DAYS.
+    Returns (dataframe sorted worst-first, number of class days).
+    """
+    first, last = month_bounds(year, month)
+    rows = database.query_attendance(first, last, None)
+    class_days = sorted({r["date"] for r in rows})
+
+    per_roll: dict = {}
+    for r in rows:
+        per_roll.setdefault(r["roll_no"], {})[r["date"]] = r["status"]
+
+    records = []
+    for student in database.list_students():
+        registered_on = (student["created_at"] or "")[:10]
+        days = [d for d in class_days if d >= registered_on]
+        marked = {d: s for d, s in per_roll.get(student["roll_no"], {}).items() if d in days}
+        late = sum(1 for s in marked.values() if s == "LATE")
+        attended = len(marked)
+        present = attended - late
+        absent = len(days) - attended
+        if days:
+            pct = round(100.0 * attended / len(days), 1)
+            if pct < config.SHORTAGE_PERCENT:
+                status = "SHORTAGE"
+            elif pct < config.SHORTAGE_PERCENT + config.SHORTAGE_WARNING_MARGIN:
+                status = "AT RISK"
+            else:
+                status = "OK"
+        else:
+            pct, status = None, "NO CLASS DAYS"
+        records.append({"Roll No": student["roll_no"], "Name": student["name"],
+                        "Class days": len(days), "Present": present, "Late": late,
+                        "Absent": absent, "Attendance %": pct, "Status": status})
+
+    if not records:
+        return pd.DataFrame(columns=REPORT_COLUMNS), len(class_days)
+    df = pd.DataFrame(records)[REPORT_COLUMNS]
+    df = df.sort_values("Attendance %", na_position="last", kind="stable").reset_index(drop=True)
+    return df, len(class_days)
 
 
 def dataframe_to_csv_bytes(df: pd.DataFrame) -> bytes:
