@@ -2,8 +2,27 @@
 
 Computer Vision project · Superior University Lahore, Gold Campus
 
-Registered students are recognised from their face and marked **PRESENT** automatically.
+Registered students check in by face and are marked **PRESENT** (or **LATE**) automatically.
 Built with **Python · Streamlit · OpenCV (YuNet detection + SFace recognition) · NumPy · Pandas · SQLite**.
+
+## The problem this project addresses
+
+Attendance is only useful if it is honest and if students learn about a problem early.
+
+1. **Proxy attendance.** Roll calls and photo-only systems are easy to cheat: a friend answers for an absent
+   student, or a photo is held up to the camera. This project adds a **random head-turn liveness check** (look
+   straight, then turn the head both ways in random order). A flat photo cannot do this, and a printed photo
+   rotated like a card keeps the same nose-to-eye proportions, so it should not pass. Failed check-ins are counted
+   on the dashboard as **proxy attempts blocked**.
+2. **Late discovery of short attendance.** Students are barred from exams when attendance falls short, often
+   discovered only at the end. For example, [NUML Islamabad students asked for relief](https://tribune.com.pk/story/2523177/entertainment)
+   after being barred from final exams (Express Tribune, 20 January 2025). The **Monthly Report** shows every
+   student's attendance %, late and absent days, and flags **SHORTAGE** and **AT RISK** students while there is
+   still time to act.
+
+**Evidence to collect for your report (do not invent numbers):** a short survey of classmates (e.g. "Have you seen
+proxy attendance in class?", "How many minutes does roll call take?"), a stopwatch timing of one roll call, and
+your own attack test results from section 7.
 
 ---
 
@@ -32,8 +51,10 @@ Built with **Python · Streamlit · OpenCV (YuNet detection + SFace recognition)
 | `modules/face_detection.py` | YuNet → face boxes + 5 landmarks; drawing helper | OpenCV |
 | `modules/face_recognition.py` | Align + SFace feature; `Gallery.identify()` cosine matching | `database` (gallery load) |
 | `modules/student_manager.py` | Validate, extract embeddings, save images, delete | detection, recognition, database |
-| `modules/attendance_manager.py` | Recognise faces in an image, mark attendance, reports/CSV | detection, recognition, database |
-| `app.py` | Six Streamlit pages; no business logic | all modules above |
+| `modules/attendance_manager.py` | Recognise faces, mark PRESENT/LATE, monthly report, CSV | detection, recognition, database |
+| `modules/liveness.py` | Head-turn challenge: yaw from landmarks, random order, same-person check (no camera/model code) | config |
+| `app.py` | Seven Streamlit pages; no business logic | all modules above |
+| `modules/ui.py` | Look and feel: CSS, page header, KPI cards, badges, result cards, styled tables | streamlit, pandas |
 | `download_models.py` | Verified download of the ONNX models | internet (GitHub) |
 
 **Recognition flow:** image → YuNet (face + landmarks) → align to 112×112 → SFace 128-D vector → L2-normalise →
@@ -60,6 +81,7 @@ face_attendance_system/
 │   ├── face_recognition.py
 │   ├── student_manager.py
 │   ├── attendance_manager.py
+│   ├── liveness.py
 │   └── database.py
 ├── data/
 │   ├── students/             One folder of face photos per student
@@ -112,10 +134,17 @@ A file of only a few hundred bytes is a Git LFS pointer or error page, and the a
 1. **Student Registration** - name, unique roll number, then upload or capture 3-10 photos (front, slight turns,
    different light). Photos with no face, several faces, or blur are rejected with a reason. A face that already
    belongs to another student is refused, so one person cannot be registered twice.
-2. **Face Recognition** - three modes: *Camera snapshot* (works everywhere), *Upload photo*, and *Live webcam*
-   (local only). Result shows name + roll number, or **UNKNOWN - NOT REGISTERED**, with a bounding box.
+2. **Face Recognition** - four tabs. **🛡️ Secure check-in (head-turn)** is the mode for real attendance: take 3
+   photos (look straight, then turn your head the two requested ways, order random). *Quick snapshot*, *Upload
+   photo* and *Live webcam* (local only) have **no liveness check** - use them for testing and demos. Result shows
+   name + roll number, or **UNKNOWN - NOT REGISTERED**, with a bounding box. Arriving after the class start time
+   plus the grace period is saved as **LATE** (set `CLASS_START_TIME` and `LATE_GRACE_MINUTES` in `config.py`).
 3. **Attendance Records** - Today / complete history / custom date range, search by name or roll number, CSV download.
-4. **Student Management** - list, details, extra photos, add, delete (removes photos, features and attendance).
+4. **Monthly Report** - per student: class days, present, late, absent, attendance %, and status
+   (**OK / AT RISK / SHORTAGE**), sorted worst first, with CSV download. A *class day* is any day on which at least
+   one student was marked (there is no timetable). Set `SHORTAGE_PERCENT` in `config.py` to **your university's
+   own rule** (75% is common but check yours).
+5. **Student Management** - list, details, extra photos, add, delete (removes photos, features and attendance).
 
 ### Camera permissions
 Browsers allow camera access only on **https** pages or `localhost`. Click **Allow** when asked. If you clicked
@@ -171,11 +200,46 @@ Two extra rules protect against wrong matches: the best student must beat the se
   beard compared with the registration photos, blurry or tiny faces.
 - A threshold only sets the balance between these two errors. It does **not** guarantee perfect recognition.
 
-### Printed-photo / replay attacks - limitation
-**This project does not implement true liveness detection**, so a printed photo or a phone/tablet screen showing a
-student's face can still be accepted. Safeguards that are implemented reduce casual cheating only: minimum face size,
-sharpness check, ambiguity check, 4-frame confirmation in live mode, and one record per student per day. If
-attendance matters (exams, payroll), have a person supervise the camera or add a dedicated liveness model.
+### Liveness (head-turn check): what it does and does NOT do
+The Secure check-in measures head turn from YuNet's 5 landmarks:
+`yaw = (nose_x − midpoint_of_eyes_x) / eye_distance`. It is about 0 for a straight face and grows as the head
+turns, because the nose is in front of the face plane. Three photos are requested (straight, then left and right in
+random order). Each must show its pose, and the turned photos must still match the straight one
+(`LIVENESS_SAME_PERSON_MIN`). After `LIVENESS_MAX_POSE_FAILURES` rejected photos the attempt is blocked and counted.
+
+*Why it should stop a flat photo:* tilting or rotating a flat picture scales the nose offset and the eye distance
+by the same factor, so the ratio barely changes. This is the reasoning, **not a measured result: test it (below)**.
+
+**It does NOT stop:** a person holding photos of the student taken at the required angles, a recorded video played
+in time with the challenge, or a 3D mask. The random order only makes this harder, not impossible. It also does
+not stop a student from lending their face in person. For high-stakes use, supervise the camera.
+The other safeguards (minimum face size, sharpness, ambiguity check, one record per student per day) reduce casual
+cheating only.
+
+### Calibrating the head-turn check (do this once on your own camera)
+The thresholds in `config.py` are starting values (`YAW_CENTER_MAX = 0.15`, `YAW_TURN_THRESHOLD = 0.25`).
+1. Open **Face Recognition → Secure check-in**, tick nothing, and do a genuine check-in with **Test mode** on.
+2. When a pose is rejected the app shows the measured head turn, e.g. `+0.18`. If you turn clearly but the value stays
+   below 0.25, lower `YAW_TURN_THRESHOLD` a little. If a "straight" photo is rejected, raise `YAW_CENTER_MAX`.
+3. If "turn LEFT" is accepted when you turn RIGHT, your camera saves a mirrored picture: tick **Left/right feels
+   reversed** (or set `CAMERA_IS_MIRRORED = True`).
+4. Do 10 genuine check-ins; they should nearly all pass. Then run the attack tests below.
+
+### Evaluation: measure the attacks (this is your project's result)
+Run each test about 10 times, in **Quick snapshot** (no liveness) and in **Secure check-in**, with Test mode off on a
+fresh registered student. Record counts, and report them exactly as measured, including failures.
+
+| Attack | Quick snapshot: accepted / 10 | Secure check-in: accepted / 10 |
+|---|---|---|
+| Genuine student (baseline, should pass) | | |
+| Printed photo of the student | | |
+| Photo of the student on a phone screen | | |
+| Several photos of the student at different angles | | |
+| Recorded video of the student turning their head | | |
+| Unregistered person (should be UNKNOWN) | | |
+
+Also record: genuine-student pass rate in different light, and the dashboard's *Proxy attempts blocked* count.
+Expect the last two attack rows to be the weak points; say so in your report.
 
 ## 8. Testing checklist
 
@@ -200,6 +264,13 @@ Tick each item on the machine you will present with.
 - [ ] **CSV export:** download opens in Excel with the same rows and columns.
 - [ ] **Live webcam (local):** Start → face recognised after a few frames → toast; Stop works.
 - [ ] **Delete student:** removes the student, their photos folder, and their attendance rows.
+- [ ] **Secure check-in (genuine):** start, follow the 3 instructions → "Liveness check passed", name shown, attendance saved.
+- [ ] **Secure check-in (photo attack):** hold a printed photo/phone photo for every step → pose rejected, blocked after
+      the allowed attempts, no attendance saved, dashboard *Proxy attempts blocked* increases.
+- [ ] **Secure check-in (stranger):** an unregistered person who turns their head → UNKNOWN - NOT REGISTERED.
+- [ ] **LATE status:** temporarily set `CLASS_START_TIME` to a time in the past with `LATE_GRACE_MINUTES = 0` →
+      check-in is saved as LATE (restore the real time afterwards).
+- [ ] **Monthly Report:** shows class days, present/late/absent, attendance %, SHORTAGE / AT RISK flags, and CSV downloads.
 - [ ] **Restart persistence:** stop the app (Ctrl+C), start again → students and attendance are still there.
 - [ ] **Admin password (if set):** wrong password rejected, correct one opens the app, Sign out works.
 - [ ] **Cloud deployment:** the deployed https app loads, models download, the browser camera permission prompt
@@ -216,3 +287,37 @@ Tick each item on the machine you will present with.
 | Live webcam "could not open" | Live mode needs a camera on the server machine; use *Camera snapshot* online. |
 | Student keeps showing UNKNOWN | Add more photos in different light; check the similarity in "Match details"; lower threshold slightly. |
 | Wrong person accepted | Raise the threshold; register more photos of look-alike students. |
+
+## Anti-spoofing model (trained by the student)
+
+Besides the head-turn challenge, the app can use a small CNN that looks at the face crop and says
+**real** or **spoof** (phone screen / printed photo).
+
+| Item | Value |
+|---|---|
+| Model | MobileNetV3-small, fine-tuned from ImageNet weights, exported to ONNX (`models/liveness_detector.onnx`, about 6 MB) |
+| Runs with | plain OpenCV (`cv2.dnn`), no extra library |
+| Data | LCC-FASD (Kaggle `faber24/lcc-fasd`), license "Unknown", academic use only; images are not in this repo |
+| Split | dataset's own train / development / evaluation folders; balanced to 1223 / 405 / 314 images per class |
+| Training | 8 epochs on a free Colab T4 GPU; code in `training/train_antispoof_colab.py` |
+| Test accuracy | **88%** (precision 0.88, recall 0.88) |
+| Real called spoof | 57 of 314 (18%) |
+| Spoof accepted as real | 21 of 314 (6.7%) |
+
+Flow: `Camera -> YuNet (find face) -> anti-spoof model -> if real: SFace (match student) -> mark attendance`.
+A face called spoof is never matched or marked; it shows `SPOOF DETECTED` and is counted under
+"Proxy blocked" on the dashboard.
+
+**Honest limits.** These numbers are for the dataset, not for this project's camera. The training set has many
+near-identical frames of the same person (train accuracy 99.5% vs validation 90.7%, i.e. overfitting). About 1 real
+face in 5 may be wrongly refused, and about 1 spoof in 15 may pass, so the model is an extra layer next to the
+head-turn challenge, not a replacement. Measure it on your own camera and put the result below.
+
+Settings are in `config.py` (`ANTISPOOF_ENABLED`, `ANTISPOOF_SPOOF_THRESHOLD`). A sidebar switch on the Face
+Recognition page turns the model off for testing with uploaded photos.
+
+| Own-camera test | Tries | Result |
+|---|---|---|
+| Real student accepted | [__] | [__] |
+| Phone-screen photo blocked | [__] | [__] |
+| Printed photo blocked | [__] | [__] |

@@ -24,9 +24,9 @@ from modules import attendance_manager as am
 from modules import database
 from modules import liveness
 from modules import student_manager as sm
-from modules import ui
+from modules import antispoof, ui
 from modules.face_detection import FaceDetector, ModelError
-from modules.face_recognition import (AMBIGUOUS, LOW_QUALITY, MATCH, UNKNOWN,
+from modules.face_recognition import (AMBIGUOUS, LOW_QUALITY, MATCH, SPOOF, UNKNOWN,
                                       FaceRecognizer, Gallery)
 
 st.set_page_config(page_title=config.APP_TITLE, page_icon="🎓", layout="wide",
@@ -54,6 +54,19 @@ def init_app() -> bool:
 def load_models() -> Tuple[FaceDetector, FaceRecognizer]:
     download_models.ensure_models()          # no-op when the files are already there
     return FaceDetector(), FaceRecognizer()
+
+
+@st.cache_resource(show_spinner=False)
+def load_antispoof():
+    """The trained anti-spoofing model, or None when its file is missing."""
+    return antispoof.load()
+
+
+def active_antispoof():
+    """The anti-spoofing model if it exists and the sidebar switch is on, else None."""
+    if not st.session_state.get("antispoof_on", True):
+        return None
+    return load_antispoof()
 
 
 def get_models() -> Optional[Tuple[FaceDetector, FaceRecognizer]]:
@@ -145,6 +158,8 @@ def report_outcomes(outcomes: List[am.FaceOutcome], saved: bool) -> None:
         elif m.status == UNKNOWN:
             ui.result_card("red", "?", f"{tag}UNKNOWN / NOT REGISTERED",
                            f"Best similarity {m.score:.2f}, below the threshold", "UNKNOWN")
+        elif m.status == SPOOF:
+            ui.result_card("red", "!", f"{tag}SPOOF DETECTED", str(m.reason), "SPOOF")
         elif m.status == AMBIGUOUS:
             ui.result_card("amber", "?", f"{tag}Ambiguous match", str(m.reason), "AMBIGUOUS")
         elif m.status == LOW_QUALITY:
@@ -299,7 +314,7 @@ def process_and_show(image_bgr: np.ndarray, detector: FaceDetector, recognizer: 
         return
     with st.spinner("Recognising..."):
         outcomes = am.process_image(image_bgr, detector, recognizer, gallery, threshold,
-                                    mark=save, log_unknown=save)
+                                    mark=save, log_unknown=save, antispoof=active_antispoof())
     show_bgr(am.annotate(image_bgr, outcomes))
     report_outcomes(outcomes, saved=save)
     if outcomes:
@@ -323,6 +338,7 @@ def run_live(detector: FaceDetector, recognizer: FaceRecognizer, threshold: floa
         return
 
     frame_slot, status_slot = st.empty(), st.empty()
+    spoof_model = active_antispoof()
     streaks: dict = {}
     marked: set = set()
     last_unknown_log = 0.0
@@ -337,7 +353,7 @@ def run_live(detector: FaceDetector, recognizer: FaceRecognizer, threshold: floa
                 scale = 640 / frame.shape[1]
                 frame = cv2.resize(frame, (640, int(frame.shape[0] * scale)))
 
-            outcomes = am.recognise_faces(frame, detector, recognizer, gallery, threshold)
+            outcomes = am.recognise_faces(frame, detector, recognizer, gallery, threshold, spoof_model)
             seen = set()
             now = time.time()
             for o in outcomes:
@@ -352,6 +368,9 @@ def run_live(detector: FaceDetector, recognizer: FaceRecognizer, threshold: floa
                             st.toast(f"✅ {m.name} ({m.roll_no}) marked {o.status} at {o.marked_time}")
                         else:
                             st.toast(f"ℹ️ {m.name} was already marked today")
+                elif m.status == SPOOF and save and now - last_unknown_log > 10:
+                    database.insert_unknown(m.score, f"{database.LIVENESS_REASON_PREFIX}: {m.reason}")
+                    last_unknown_log = now
                 elif m.status in (UNKNOWN, AMBIGUOUS) and save and now - last_unknown_log > 10:
                     database.insert_unknown(m.score, m.reason or m.status)
                     last_unknown_log = now
@@ -382,8 +401,10 @@ def _capture_features(photo, detector: FaceDetector, recognizer: FaceRecognizer)
     if len(faces) > 1:
         return None, "More than one face in the photo. Only the student should be in front of the camera."
     feature, sharpness = recognizer.extract(image, faces[0])
+    model = active_antispoof()
+    spoof = model.spoof_probability(image, faces[0]) if model is not None else None
     return {"feature": feature, "sharp": sharpness, "yaw": liveness.yaw_ratio(faces[0]),
-            "face": faces[0], "jpeg": data}, None
+            "face": faces[0], "jpeg": data, "spoof": spoof}, None
 
 
 def _reset_liveness() -> None:
@@ -398,10 +419,18 @@ def _finish_liveness(steps: List[str], data: list, flip: bool, threshold: float,
         result = liveness.verify_sequence(steps, [d["yaw"] for d in data],
                                           [d["feature"] for d in data], flip)
         center = data[0]
-        final = {"passed": result.passed, "reason": result.reason, "jpeg": center["jpeg"]}
-        if not result.passed:
+        passed, reason = result.passed, result.reason
+        spoof_probs = [d["spoof"] for d in data if d.get("spoof") is not None]
+        if passed and spoof_probs:
+            mean_spoof = sum(spoof_probs) / len(spoof_probs)      # average of the 3 photos
+            if mean_spoof >= config.ANTISPOOF_SPOOF_THRESHOLD:
+                passed = False
+                reason = ("Anti-spoof model: the photos look like a phone screen or printed photo "
+                          f"(average spoof probability {mean_spoof:.2f}).")
+        final = {"passed": passed, "reason": reason, "jpeg": center["jpeg"]}
+        if not passed:
             if save:
-                database.insert_unknown(None, f"{database.LIVENESS_REASON_PREFIX}: {result.reason}")
+                database.insert_unknown(None, f"{database.LIVENESS_REASON_PREFIX}: {reason}")
         else:
             gallery = Gallery.from_database()
             match = gallery.identify(center["feature"], center["sharp"], threshold)
@@ -512,11 +541,18 @@ def page_recognition() -> None:
                               help="Higher = stricter (fewer false accepts, more false rejects).")
         test_mode = st.checkbox("Test mode (do not save attendance)", value=False,
                                 help="Use this while tuning the threshold with test images.")
+        if load_antispoof() is not None:
+            st.checkbox("Anti-spoofing model (real vs phone/photo)", value=True, key="antispoof_on",
+                        help="A trained CNN that blocks faces that look like a phone screen or a printed photo. "
+                             "Switch it off to test with uploaded photos.")
+        else:
+            st.caption("Anti-spoofing model not found. Put liveness_detector.onnx in the models folder to enable it.")
     save = not test_mode
 
     ui.callout("warn", "<b>Which tab to use:</b> <b>Secure check-in</b> asks for a random head turn, so a printed "
                        "photo or a single phone-screen photo should be refused. <b>Quick snapshot, Upload photo and "
-                       "Live webcam have NO liveness check</b> - use them for testing and demos only.<br>"
+                       "Live webcam have no head-turn check</b>; they rely only on the trained anti-spoofing model "
+                       "(about 88% accurate on its test set), so use them for testing and demos.<br>"
                        "<b>Limits:</b> a person holding photos of the student taken at the right angles, or a "
                        "recorded video played in time with the challenge, may still pass. Other safeguards "
                        "(sharpness, minimum face size, ambiguity check, one entry per student per day) reduce, "
