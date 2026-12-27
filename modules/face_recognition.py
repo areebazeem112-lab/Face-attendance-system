@@ -24,11 +24,12 @@ MATCH = "MATCH"
 UNKNOWN = "UNKNOWN"
 AMBIGUOUS = "AMBIGUOUS"
 LOW_QUALITY = "LOW_QUALITY"
+SPOOF = "SPOOF"                  # anti-spoofing model says: phone screen / printed photo
 
 
 @dataclass
 class MatchResult:
-    status: str                       # MATCH / UNKNOWN / AMBIGUOUS / LOW_QUALITY
+    status: str                       # MATCH / UNKNOWN / AMBIGUOUS / LOW_QUALITY / SPOOF
     student_id: Optional[int] = None
     roll_no: Optional[str] = None
     name: Optional[str] = None
@@ -45,6 +46,8 @@ class MatchResult:
             return "AMBIGUOUS"
         if self.status == LOW_QUALITY:
             return "LOW QUALITY"
+        if self.status == SPOOF:
+            return "SPOOF DETECTED"
         return "UNKNOWN - NOT REGISTERED"
 
 

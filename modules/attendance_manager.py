@@ -20,7 +20,7 @@ import pandas as pd
 import config
 from modules import database
 from modules.face_detection import FaceDetector, draw_face
-from modules.face_recognition import (AMBIGUOUS, LOW_QUALITY, MATCH, UNKNOWN,
+from modules.face_recognition import (AMBIGUOUS, LOW_QUALITY, MATCH, SPOOF, UNKNOWN,
                                       FaceRecognizer, Gallery, MatchResult)
 
 # Events returned for each processed face
@@ -91,11 +91,27 @@ def mark_attendance(match: MatchResult, now: Optional[datetime] = None) -> Tuple
     return ALREADY, time, status
 
 
+def spoof_outcome(face: np.ndarray, spoof_prob: float) -> FaceOutcome:
+    """Outcome for a face the anti-spoofing model rejected (never matched, never marked)."""
+    reason = f"Anti-spoof model: looks like a phone screen or printed photo (spoof probability {spoof_prob:.2f})."
+    return FaceOutcome(face=face, match=MatchResult(SPOOF, score=spoof_prob, reason=reason))
+
+
 def recognise_faces(image_bgr: np.ndarray, detector: FaceDetector, recognizer: FaceRecognizer,
-                    gallery: Gallery, threshold: Optional[float] = None) -> List[FaceOutcome]:
-    """Detect and identify every face. Does NOT touch the database."""
+                    gallery: Gallery, threshold: Optional[float] = None,
+                    antispoof=None) -> List[FaceOutcome]:
+    """Detect and identify every face. Does NOT touch the database.
+
+    `antispoof` is an optional modules.antispoof.AntiSpoofModel. When given, a face it
+    calls a spoof is returned as SPOOF and is NOT matched against the students.
+    """
     outcomes = []
     for face in detector.detect(image_bgr):
+        if antispoof is not None:
+            spoof_prob = antispoof.spoof_probability(image_bgr, face)
+            if spoof_prob >= config.ANTISPOOF_SPOOF_THRESHOLD:
+                outcomes.append(spoof_outcome(face, spoof_prob))
+                continue
         feature, sharpness = recognizer.extract(image_bgr, face)
         outcomes.append(FaceOutcome(face=face, match=gallery.identify(feature, sharpness, threshold)))
     return outcomes
@@ -111,6 +127,8 @@ def annotate(image_bgr: np.ndarray, outcomes: List[FaceOutcome]) -> np.ndarray:
             label = f"{o.match.name} | {o.match.roll_no}"
         elif status == UNKNOWN:
             color, label = RED, "UNKNOWN - NOT REGISTERED"
+        elif status == SPOOF:
+            color, label = RED, "SPOOF DETECTED"
         elif status == AMBIGUOUS:
             color, label = ORANGE, "AMBIGUOUS"
         else:
@@ -121,9 +139,9 @@ def annotate(image_bgr: np.ndarray, outcomes: List[FaceOutcome]) -> np.ndarray:
 
 def process_image(image_bgr: np.ndarray, detector: FaceDetector, recognizer: FaceRecognizer,
                   gallery: Gallery, threshold: Optional[float] = None,
-                  mark: bool = True, log_unknown: bool = True) -> List[FaceOutcome]:
+                  mark: bool = True, log_unknown: bool = True, antispoof=None) -> List[FaceOutcome]:
     """Recognise all faces in a still image; mark attendance and log unknown faces."""
-    outcomes = recognise_faces(image_bgr, detector, recognizer, gallery, threshold)
+    outcomes = recognise_faces(image_bgr, detector, recognizer, gallery, threshold, antispoof)
     seen_today = set()
     for o in outcomes:
         if o.match.status == MATCH and mark:
@@ -132,6 +150,9 @@ def process_image(image_bgr: np.ndarray, detector: FaceDetector, recognizer: Fac
                 continue
             seen_today.add(o.match.student_id)
             o.event, o.marked_time, o.status = mark_attendance(o.match)
+        elif o.match.status == SPOOF and log_unknown:
+            # Counted on the dashboard as "Proxy blocked", like a failed head-turn.
+            database.insert_unknown(o.match.score, f"{database.LIVENESS_REASON_PREFIX}: {o.match.reason}")
         elif o.match.status in (UNKNOWN, AMBIGUOUS) and log_unknown:
             database.insert_unknown(o.match.score, o.match.reason or o.match.status)
     return outcomes

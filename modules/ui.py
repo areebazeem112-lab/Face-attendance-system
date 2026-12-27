@@ -28,7 +28,7 @@ TONES = {
 STATUS_TONES = {
     "PRESENT": "green", "OK": "green", "MATCH": "green",
     "LATE": "amber", "AT RISK": "amber", "AMBIGUOUS": "amber", "LOW_QUALITY": "amber",
-    "SHORTAGE": "red", "UNKNOWN": "red", "ABSENT": "red",
+    "SHORTAGE": "red", "UNKNOWN": "red", "SPOOF": "red", "ABSENT": "red",
     "NO CLASS DAYS": "grey",
 }
 
